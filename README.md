@@ -115,6 +115,7 @@ The extension registers the `/pruner` command:
   - **Summarizer model** — unified 2-step model + thinking picker (Scoped/All toggle + fuzzy search), or reset to **Active model (default)**
   - **Batching mode** — switch between per-agent-message and per-turn summaries
   - **Batch calls** — switch between **Parallel** (default, concurrent batch calls) and **Serial** (one summarizer call at a time)
+  - **Min raw chars to prune** — skip batches whose raw tool output is below this many chars (default 700, `0` disables)
 - **Display** tab:
   - **Prune status line** — show or hide the footer status widget and queued turn notifications
   - **Show tokens & cost** — include cumulative summarizer tokens and dollar cost in the visible footer (shown when the status line is visible)
@@ -145,6 +146,7 @@ When the model calls `context_prune`:
 - All pending tool-call batches are summarized (in parallel by default, or serially one call at a time when `batchExecution` is set to `"serial"`)
 - While the tool is running, compact live progress is streamed into the tool output box above the input (for example `Context prune running… batch 2/4 · 1.2k chars received`)
 - If the summary is smaller than the raw tool-result text it would replace, the original outputs are pruned from future context and a summary message is injected as a steer
+- If the batch's raw tool-result text is below `minRawCharsToPrune`, pruning is skipped quietly for that range before the summarizer runs: the original results remain in context and the prune frontier still advances
 - If the summary is larger than the raw tool-result text, pruning is skipped for that attempted range: the original tool results remain in context, but the prune frontier still advances so the next prune attempt starts after that range instead of retrying it forever
 
 The tool is guided by a system prompt that instructs the model to use it after completing a meaningful batch of work (not after every trivial call).
@@ -223,11 +225,13 @@ Only keys that differ from their defaults are written to disk. For example:
 | `notifySkipped` | `true` / `false` | `true` |
 | `batchingMode` | `"turn"` / `"agent-message"` | `"agent-message"` |
 | `batchExecution` | `"parallel"` / `"serial"` | `"parallel"` |
+| `minRawCharsToPrune` | integer ≥ 0 (raw tool-result chars; `0` disables) | `700` |
 
 - `showPruneStatusLine: true` keeps the prune footer widget and the automatic queued-turn notice visible. Turn it off if you want pruning to stay active without that extra status noise.
 - `showPruneStatusCost: false` keeps status (mode, pending turns, summarizing) without token/cost details. Defaults to `true` for backward compatibility. Configure both in `/pruner settings` → **Display**; `/pruner stats` always remains available.
 - `useNerdFontIcons: true` enables **[labs] Use Nerd Font icons**: uses Nerd Font scissors (`nf-fa-scissors`, U+F0C4) and turn (`nf-fa-refresh`, U+F021) glyphs. Off by default: uses standard Unicode `✂` and `↻`. Install/select a Nerd Font in your terminal before enabling; both footer and queued notices use the selected icons.
 - `showStartupNotice: true` shows the passive `pruner loaded — pruning ON/OFF | model: ...` info notice when a session starts. Turn it off if you want startup to stay quiet; manual command output and real errors still appear.
+- `minRawCharsToPrune: 700` skips obviously tiny batches before the summarizer runs (summaries of small batches are typically ~600–700 chars, so they rarely save space). Skipped results stay in context and the prune frontier advances. Set it to `0` to disable the guard.
 - `remindUnprunedCount: true` appends a small ephemeral `<pruner-note>` to the last tool result before each LLM call to remind the model of the number of unpruned tool calls in context. This only has an effect when `pruneOn` is set to `"agentic-auto"`.
 - `notifySkipped: false` silences the "skipped pruning" warning shown when a summary would be larger than the raw tool output it replaces (pruning is skipped in that case; only the notification is suppressed).
 - `batchingMode: "turn"` keeps one summary per assistant tool-using turn. This is mainly useful for debugging or closely inspecting prune behavior. `batchingMode: "agent-message"` is the default and recommended setting because it merges all assistant turns between two user messages into one summary.

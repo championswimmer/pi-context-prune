@@ -196,6 +196,11 @@ export interface ContextPruneConfig extends Record<string, unknown> {
   /** When to trigger summarization and pruning */
   pruneOn: PruneOn;
   /**
+   * Minimum raw tool-result character count required before a batch is even
+   * considered for summarization. 0 disables this pre-summarization guard.
+   */
+  minRawCharsToPrune: number;
+  /**
    * Whether to inject a small ephemeral reminder before each LLM call
    * telling the model how many unpruned tool-call results have piled up.
    * Only honored when `enabled && pruneOn === "agentic-auto"`. In all other
@@ -231,6 +236,7 @@ export const DEFAULT_CONFIG: ContextPruneConfig = {
   showStartupNotice: true,
   summarizerModel: null,
   pruneOn: "agentic-auto",
+  minRawCharsToPrune: 700,
   remindUnprunedCount: true,
   notifySkipped: true,
   batchingMode: "agent-message",
@@ -315,7 +321,7 @@ export interface SummarizerStats {
 }
 
 /** Outcome of the most recent completed prune attempt. */
-type PruneFrontierOutcome = "summarized" | "skipped-oversized";
+type PruneFrontierOutcome = "summarized" | "skipped-oversized" | "skipped-too-small" | "skipped";
 
 /**
  * Snapshot of the last successfully completed prune attempt boundary.

@@ -222,6 +222,21 @@ export const contextPruneSettingsSchema = defineSettings({
         },
       ],
     }),
+    // Fork: skip tiny batches before paying for a summarizer call. Small batches
+    // usually produce summaries (~600-700 chars) at least as large as the raw output.
+    minRawCharsToPrune: field.integer<ContextPruneConfig>({
+      tab: "summarizer",
+      label: "Min raw chars to prune",
+      default: DEFAULT_CONFIG.minRawCharsToPrune,
+      min: 0,
+      step: 100,
+      unit: "chars",
+      format: (val) => (val === 0 ? "Disabled" : `${val} chars`),
+      description: (values) =>
+        values.minRawCharsToPrune === 0
+          ? "No minimum raw-size guard. Every pending batch can be summarized; the oversized-summary check still decides whether pruning is kept."
+          : `Only summarize batches whose raw tool-result text is at least ${values.minRawCharsToPrune} chars. Smaller batches are skipped quietly before the summarizer runs. 0 disables.`,
+    }),
 
     showPruneStatusLine: field.boolean<ContextPruneConfig>({
       tab: "display",
