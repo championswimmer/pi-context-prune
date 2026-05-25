@@ -222,6 +222,19 @@ export const contextPruneSettingsSchema = defineSettings({
         },
       ],
     }),
+    // Fork: cap concurrent summarizer calls so many pending batches do not
+    // hammer provider rate limits (upstream parallel mode is unbounded).
+    summarizerConcurrency: field.integer<ContextPruneConfig>({
+      tab: "summarizer",
+      label: "Max parallel calls",
+      default: DEFAULT_CONFIG.summarizerConcurrency,
+      min: 1,
+      max: 16,
+      step: 1,
+      visibleWhen: (values) => values.batchExecution === "parallel",
+      description: (values) =>
+        `Run up to ${values.summarizerConcurrency} summarizer request${values.summarizerConcurrency === 1 ? "" : "s"} at a time in parallel mode. Lower is safer for provider limits; higher is faster with many batches.`,
+    }),
     // Fork: skip tiny batches before paying for a summarizer call. Small batches
     // usually produce summaries (~600-700 chars) at least as large as the raw output.
     minRawCharsToPrune: field.integer<ContextPruneConfig>({

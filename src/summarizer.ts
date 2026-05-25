@@ -220,6 +220,7 @@ export async function summarizeBatches(
       },
     });
     options.onProgress?.(index, batches.length, batch, result ? "done" : "skipped");
+    options.onBatchComplete?.(index, batches.length, batch, result);
     return result;
   };
 
@@ -240,13 +241,22 @@ export async function summarizeBatches(
     return results;
   }
 
-  // Parallel (default) — one LLM call per batch, all in flight simultaneously.
-  // Wait for every in-flight call even on abort, so final usage callbacks and
-  // stats persistence cannot race with flushPending's finally block.
-  const settled = await Promise.allSettled(
-    batches.map((batch, index) => runBatch(batch, index))
-  );
+  // Parallel (default) — bounded worker pool (fork: config.summarizerConcurrency)
+  // preserving input order. Wait for every active worker even on abort, so final
+  // usage callbacks and stats persistence cannot race with flushPending's finally block.
+  const results: Array<SummarizeResult | null> = new Array(batches.length).fill(null);
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < batches.length) {
+      if (options.signal?.aborted) throw new Error("summarizeBatches: aborted before next batch");
+      const index = nextIndex++;
+      results[index] = await runBatch(batches[index], index);
+    }
+  };
+  const limit = Math.max(1, Math.floor(config.summarizerConcurrency || 1));
+  const workerCount = Math.min(limit, batches.length);
+  const settled = await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
   const failure = settled.find((result) => result.status === "rejected");
   if (failure?.status === "rejected") throw failure.reason;
-  return settled.map((result) => (result.status === "fulfilled" ? result.value : null));
+  return results;
 }

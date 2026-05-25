@@ -82,6 +82,7 @@ const SUBCOMMANDS = [
   { value: "thinking", label: "thinking  — show or set the summarizer thinking level" },
   { value: "prune-on", label: "prune-on  — show or set the trigger mode" },
   { value: "batching", label: "batching  — show or set the batching mode (turn / agent-message)" },
+  { value: "concurrency", label: "concurrency — show or set max parallel summarizer calls" },
   { value: "stats",   label: "stats     — show cumulative summarizer token/cost stats" },
   { value: "tree",    label: "tree      — browse pruned tool calls in a foldable tree" },
   { value: "now",     label: "now       — flush pending tool calls immediately (widget progress)" },
@@ -148,6 +149,7 @@ Batching mode:
 Batch calls (configurable in /pruner settings):
   - parallel (default): summarize multiple pending batches concurrently for lower latency on cloud APIs.
   - serial: summarize pending batches one at a time. Safe for local or rate-limited setups.
+  /pruner concurrency [n] shows or sets the max parallel summarizer calls in parallel mode (default 4).
 
 Minimum raw-size guard (Min raw chars to prune, default 700):
   - Batches whose raw tool-result text is below the threshold are skipped quietly before the summarizer runs;
@@ -388,7 +390,7 @@ export function registerCommands(
             ? `${summarizerThinkingLabel(cfg.summarizerModel.thinkingLevel)} (${cfg.summarizerModel.thinkingLevel})`
             : "default (active model)";
           ctx.ui.notify(
-            `pruner status:\n  enabled:  ${cfg.enabled}\n  model:    ${modelLine}\n  thinking: ${thinkingLine}\n  trigger:  ${mode}\n  batching: ${batchingModeLabel(cfg.batchingMode)} (${cfg.batchingMode})\n  calls:    ${batchExecutionLabel(cfg.batchExecution)} (${cfg.batchExecution})\n  min raw:  ${cfg.minRawCharsToPrune === 0 ? "disabled" : `${cfg.minRawCharsToPrune} chars`}\n  status:   ${pruneStatusLineLabel(cfg)}\n  icons:    ${cfg.useNerdFontIcons ? "Nerd Font (labs)" : "Unicode"}\n  startup:  ${cfg.showStartupNotice ? "on" : "off"}\n  remind:   ${cfg.remindUnprunedCount ? "on" : "off"} (agentic-auto only)${statsLine}`,
+            `pruner status:\n  enabled:  ${cfg.enabled}\n  model:    ${modelLine}\n  thinking: ${thinkingLine}\n  trigger:  ${mode}\n  batching: ${batchingModeLabel(cfg.batchingMode)} (${cfg.batchingMode})\n  calls:    ${batchExecutionLabel(cfg.batchExecution)} (${cfg.batchExecution})${cfg.batchExecution === "parallel" ? `, max ${cfg.summarizerConcurrency}` : ""}\n  min raw:  ${cfg.minRawCharsToPrune === 0 ? "disabled" : `${cfg.minRawCharsToPrune} chars`}\n  status:   ${pruneStatusLineLabel(cfg)}\n  icons:    ${cfg.useNerdFontIcons ? "Nerd Font (labs)" : "Unicode"}\n  startup:  ${cfg.showStartupNotice ? "on" : "off"}\n  remind:   ${cfg.remindUnprunedCount ? "on" : "off"} (agentic-auto only)${statsLine}`,
           );
           break;
         }
@@ -575,6 +577,27 @@ export function registerCommands(
         }
 
         // ── /pruner batching [value] ──
+        // ── /pruner concurrency [n] ── fork: cap parallel summarizer calls ──
+        case "concurrency": {
+          const concurrencyArg = subArgs[0];
+          if (!concurrencyArg) {
+            ctx.ui.notify(`Max parallel summarizer calls: ${currentConfig.value.summarizerConcurrency} (batch calls: ${currentConfig.value.batchExecution})`);
+            return;
+          }
+          const parsed = Number(concurrencyArg);
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 16) {
+            ctx.ui.notify("Invalid summarizer concurrency: use an integer from 1 to 16.", "warning");
+            return;
+          }
+          const updated = await patchConfig(
+            { summarizerConcurrency: parsed },
+            { cwd: ctx.cwd, trustedProject: trustedProjectFromCtx(ctx) },
+          );
+          currentConfig.value = updated.config;
+          ctx.ui.notify(`Max parallel summarizer calls set to: ${currentConfig.value.summarizerConcurrency}`);
+          break;
+        }
+
         case "batching": {
           const batchArg = subArgs[0];
           let nextBatching: ContextPruneConfig["batchingMode"];

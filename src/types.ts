@@ -196,6 +196,11 @@ export interface ContextPruneConfig extends Record<string, unknown> {
   /** When to trigger summarization and pruning */
   pruneOn: PruneOn;
   /**
+   * Fork: maximum number of summarizer LLM calls in flight at once when
+   * batchExecution is "parallel". Serial mode always runs one at a time.
+   */
+  summarizerConcurrency: number;
+  /**
    * Minimum raw tool-result character count required before a batch is even
    * considered for summarization. 0 disables this pre-summarization guard.
    */
@@ -237,6 +242,7 @@ export const DEFAULT_CONFIG: ContextPruneConfig = {
   summarizerModel: null,
   pruneOn: "agentic-auto",
   minRawCharsToPrune: 700,
+  summarizerConcurrency: 4,
   remindUnprunedCount: true,
   notifySkipped: true,
   batchingMode: "agent-message",
@@ -425,6 +431,8 @@ export interface SummarizeBatchesOptions {
   onProgress?: ProgressCallback;
   /** Receives streamed summary text character counts for each batch. */
   onBatchTextProgress?: BatchTextProgressCallback;
+  /** Invoked when one batch's summarizer call has finished (success or failed/null). */
+  onBatchComplete?: (index: number, total: number, batch: CapturedBatch, result: SummarizeResult | null) => void;
   /**
    * Abort signal forwarded to every individual summarizeBatch() call.
    * When fired, all in-flight stream calls are cancelled.
