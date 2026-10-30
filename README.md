@@ -149,6 +149,7 @@ When the model calls `context_prune`:
 - While the tool is running, compact live progress is streamed into the tool output box above the input (for example `Context prune running… batch 2/4 · 1.2k chars received`)
 - If the summary is smaller than the raw tool-result text it would replace, the original outputs are pruned from future context and a summary message is injected as a steer
 - If the batch's raw tool-result text is below `minRawCharsToPrune`, pruning is skipped quietly for that range before the summarizer runs: the original results remain in context and the prune frontier still advances
+- If streamed summary text exceeds the combined original raw tool-result length, that batch's generation is aborted immediately (other batches keep running). Any final provider usage is still recorded. The existing final size check also includes summary wrapping and recovery refs.
 - If the summary is larger than the raw tool-result text, pruning is skipped for that attempted range: the original tool results remain in context, but the prune frontier still advances so the next prune attempt starts after that range instead of retrying it forever
 
 The tool is guided by a system prompt that instructs the model to use it after completing a meaningful batch of work (not after every trivial call).

@@ -32,7 +32,7 @@ await build({
 const { default: extension } = await import(pathToFileURL(join(temp, 'index.mjs')));
 const { DEFAULT_CONFIG, CUSTOM_TYPE_FRONTIER, CUSTOM_TYPE_INDEX, CUSTOM_TYPE_STATS, CUSTOM_TYPE_SUMMARY } =
   await import(pathToFileURL(join(temp, 'src/types.mjs')));
-const { summarizeBatches } = await import(pathToFileURL(join(temp, 'src/summarizer.mjs')));
+const { summarizeBatch, summarizeBatches } = await import(pathToFileURL(join(temp, 'src/summarizer.mjs')));
 // Test real persistence in an isolated agent directory, never the user's settings.
 const agentShim = join(temp, 'agent.mjs');
 writeFileSync(agentShim, `export const getAgentDir = () => ${JSON.stringify(join(temp, 'agent'))};\n`);
@@ -60,7 +60,7 @@ const batch = (id, chars = 1000) => ({ turnIndex: Number(id) || 0, timestamp: 0,
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const tick = () => new Promise(r => setImmediate(r));
 
-function providerContext(resultFn = async () => response()) {
+function providerContext(resultFn = async () => response(), streamFn) {
   const working = [], notifications = [], starts = [];
   const ctx = { model: { provider: 'test' }, ui: {
     notify: (...args) => notifications.push(args), setWorkingMessage: message => working.push(message),
@@ -68,15 +68,16 @@ function providerContext(resultFn = async () => response()) {
     getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'test', baseUrl: 'https://example.test', env: { TEST: 'yes' } }),
     getProvider: () => ({ stream(model, context, options) {
       const index = starts.length; starts.push({ model, context, options });
+      if (streamFn) return streamFn(index, options);
       return { async *[Symbol.asyncIterator]() {}, result: () => resultFn(index, options) };
     } }),
   } };
   return { ctx, working, notifications, starts };
 }
 
-async function harness({ config = {}, resultFn, branch = [] } = {}) {
+async function harness({ config = {}, resultFn, streamFn, branch = [] } = {}) {
   globalThis.__pruneConfig = { ...DEFAULT_CONFIG, enabled: true, ...config };
-  const env = providerContext(resultFn);
+  const env = providerContext(resultFn, streamFn);
   const handlers = {}, tools = {}, entries = [], messages = [], reports = [], widgets = [];
   let active = [];
   env.ctx.ui.setWidget = (id, value) => widgets.push([id, value]);
@@ -173,6 +174,87 @@ test('threshold applies after upstream grouping and skipped results stay in cont
   const filtered = await tiny.handlers.context({ messages: originalMessages }, tiny.ctx);
   assert.equal((filtered?.messages ?? originalMessages).filter(m => m.role === 'toolResult').length,
     1, 'raw result is not pruned');
+});
+
+// A cooperative provider that would generate forever unless its signal is aborted.
+function runawayStream(options, limit, observed) {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const size of [limit - 1, limit, limit + 1]) {
+        observed.push([size, options.signal.aborted]);
+        yield { type: 'text_delta', partial: response('s'.repeat(size)) };
+        if (size <= limit) assert.equal(options.signal.aborted, false);
+      }
+      assert.fail('consumer requested more text after exceeding raw size');
+    },
+    async result() {
+      assert.equal(options.signal.aborted, true);
+      // Some providers clear their partial content when aborted.
+      return response('', 'aborted');
+    },
+  };
+}
+
+test('stream aborts strictly above combined raw size, bills usage and advances skip frontier', async () => {
+  const branch = sessionBranch([400, 400]);
+  const observed = [];
+  const h = await harness({ branch, streamFn: (_, options) => runawayStream(options, 800, observed) });
+  const progress = [];
+  const result = await h.flush(h.capture(), { onBatchTextProgress: (_, __, ___, chars) => progress.push(chars) });
+  assert.equal(result.reason, 'skipped-oversized');
+  assert.deepEqual(observed, [[799, false], [800, false], [801, false]]);
+  assert.deepEqual(progress, [0, 799, 800, 801]);
+  assert.equal(h.reports.length, 1);
+  assert.equal(stats(h).callCount, 1);
+  assert.equal(frontier(h).lastAttemptedToolCallId, '1');
+  assert.equal(h.capture().length, 0, 'oversized batch is not retried');
+  assert.equal(h.messages.length, 0);
+  assert.ok(!h.entries.some(e => e.customType === CUSTOM_TYPE_INDEX));
+  assert.ok(!h.notifications.some(([, type]) => type === 'error'));
+  const original = branch.map(e => e.message);
+  const filtered = await h.handlers.context({ messages: original }, h.ctx);
+  assert.equal((filtered?.messages ?? original).filter(m => m.role === 'toolResult').length, 2);
+});
+
+for (const concurrency of [1, 2]) test(`size abort stays local and queued batches continue (concurrency ${concurrency})`, async () => {
+  const controller = new AbortController();
+  const { ctx, starts } = providerContext(undefined, (i, options) => i === 0
+    ? runawayStream(options, 1000, [])
+    : { async *[Symbol.asyncIterator]() {}, result: async () => response('short') });
+  const results = await summarizeBatches([batch('0'), batch('1'), batch('2')],
+    { ...DEFAULT_CONFIG, summarizerConcurrency: concurrency }, ctx, { signal: controller.signal });
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(starts[0].options.signal.aborted, true);
+  assert.ok(starts.slice(1).every(s => !s.options.signal.aborted));
+  assert.deepEqual(results.map(r => r.summaryText.length), [1001, 5, 5]);
+});
+
+test('external cancellation is forwarded and takes precedence over size skip', async () => {
+  const controller = new AbortController();
+  const { ctx, starts } = providerContext(undefined, (_, options) => runawayStream(options, 1000, []));
+  const reports = [];
+  await assert.rejects(summarizeBatch(batch('0'), DEFAULT_CONFIG, ctx, {
+    signal: controller.signal,
+    onTextProgress: chars => { if (chars > 1000) controller.abort(); },
+    onUsage: r => reports.push(r),
+  }), /aborted/);
+  assert.equal(starts[0].options.signal.aborted, true);
+  assert.equal(reports.length, 1);
+});
+
+test('normal stream at raw length is not cancelled and listener is cleaned up', async () => {
+  const controller = new AbortController();
+  const { ctx, starts } = providerContext(undefined, () => ({
+    async *[Symbol.asyncIterator]() {
+      yield { type: 'text_delta', partial: response('s'.repeat(1000)) };
+    },
+    result: async () => response('s'.repeat(1000)),
+  }));
+  const result = await summarizeBatch(batch('0'), DEFAULT_CONFIG, ctx, { signal: controller.signal });
+  assert.equal(result.summaryText.length, 1000);
+  assert.equal(starts[0].options.signal.aborted, false);
+  controller.abort();
+  assert.equal(starts[0].options.signal.aborted, false, 'completed stream no longer listens to caller');
 });
 
 test('wrapped summary plus refs determines oversized skip and respects notifySkipped', async () => {
