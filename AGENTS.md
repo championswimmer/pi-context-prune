@@ -200,7 +200,7 @@ Accumulates cumulative token/cost stats for summarizer LLM calls and persists th
 | Decision | Rationale |
 |---|---|
 | Pruning only `ToolResultMessage`s | `AssistantMessage` tool-call blocks (which carry IDs) are kept so the model can call `context_tree_query` by ID |
-| Two `flushPending` delivery modes | `"runtime"` uses `pi.sendMessage` steer (safe during active agent loops); `"session"` writes via `sessionManager` directly (safe when Pi may be shutting down the session after print-mode runs) |
+| Two `flushPending` delivery modes | `"runtime"` uses `pi.sendMessage` with `triggerTurn: false` (appended safely after tool results without extending the run); `"session"` writes via `sessionManager` directly (safe when Pi may be shutting down the session after print-mode runs) |
 | `pi.appendEntry` for persistence | Session custom entries survive restarts and branch navigation; index is rebuilt on `session_start` / `session_tree` |
 | `summarizerModel: null` | Reuses the active session model (`ctx.model`) and its credentials via `ctx.modelRegistry.getApiKeyAndHeaders()` — no hidden side-channel or extra config needed |
 | Unified `summarizerModel: ModelSelection \| null` | Pairs explicit `model` (`"provider/model-id"`) and `thinkingLevel` (`off`..`max`) in one schema-validated object; `migrateLegacySettings` upgrades v2.x files in place on startup |

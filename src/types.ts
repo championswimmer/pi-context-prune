@@ -32,8 +32,8 @@
  * API CONSTRAINTS (Ph1 step 6):
  *   - Pruning MUST happen in the `context` event via { messages: filtered },
  *     never by mutating session history (pi.appendEntry / session file untouched)
- *   - Summary injection uses pi.sendMessage(..., { deliverAs: "steer" }) from
- *     inside the turn_end handler so it lands before the next LLM call
+ *   - Runtime summary injection uses pi.sendMessage(..., { triggerTurn: false })
+ *     so it lands after tool results and before the next natural LLM call
  *   - Original full tool outputs are preserved in IndexEntryData (session custom
  *     entries) and accessible via context_tree_query at any time
  *   - v1 prunes only ToolResultMessage entries; the AssistantMessage tool-call
@@ -378,7 +378,7 @@ type BatchTextProgressCallback = (
 
 /** Options accepted by `flushPending`. */
 export interface FlushOptions {
-  /** Delivery path: "runtime" uses sendMessage/steer (default); "session" writes directly to session. */
+  /** Delivery path: "runtime" uses non-triggering sendMessage (default); "session" writes directly to session. */
   delivery?: "runtime" | "session";
   /**
    * When provided, invoked before and after each batch summarizer call. Used by

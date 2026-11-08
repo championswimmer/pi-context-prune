@@ -69,7 +69,7 @@ As long agent sessions grow, every tool call adds token-heavy output to the cont
 
 1. **Captures** completed tool-result batches from `turn_end`, and re-scans the current session branch when a flush runs so unsummarized results can still be picked up
 2. **Summarizes** those batches using your configured model when the selected trigger fires
-3. **Stores** a compact hidden summary message either as a runtime steer or a session custom message, depending on the flush path
+3. **Stores** a compact hidden summary message either as a non-triggering runtime message or a session custom message, depending on the flush path
 4. **Prunes** the original verbose tool outputs from future context (`context` event)
 5. **Preserves** every original output in a session-backed index — retrievable at any time via `context_tree_query`
 
@@ -147,7 +147,7 @@ When `pruneOn` is set to `agentic-auto`, the `context_prune` tool is activated a
 When the model calls `context_prune`:
 - All pending tool-call batches are summarized (in parallel by default, or serially one call at a time when `batchExecution` is set to `"serial"`)
 - While the tool is running, compact live progress is streamed into the tool output box above the input (for example `Context prune running… batch 2/4 · 1.2k chars received`)
-- If the summary is smaller than the raw tool-result text it would replace, the original outputs are pruned from future context and a summary message is injected as a steer
+- If the summary is smaller than the raw tool-result text it would replace, the original outputs are pruned from future context and a summary message is appended after the current turn without triggering extra model turns
 - If the batch's raw tool-result text is below `minRawCharsToPrune`, pruning is skipped quietly for that range before the summarizer runs: the original results remain in context and the prune frontier still advances
 - If streamed summary text exceeds the combined original raw tool-result length, that batch's generation is aborted immediately (other batches keep running). Any final provider usage is still recorded. The existing final size check also includes summary wrapping and recovery refs.
 - If the summary is larger than the raw tool-result text, pruning is skipped for that attempted range: the original tool results remain in context, but the prune frontier still advances so the next prune attempt starts after that range instead of retrying it forever

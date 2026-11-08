@@ -169,7 +169,7 @@ graph TB
 - The `AssistantMessage` tool-call blocks are **kept** (they carry `toolCallId`s the model may reference later)
 - Only `ToolResultMessage` entries are **removed** from future context
 - Every pruned tool call is also copied into the pruner's runtime/session index with its `toolCallId`, tool name, args, status, turn index, timestamp, and full `resultText`
-- A summary message is injected as a "steer" (guaranteed to land before the next LLM call)
+- A summary message is appended after tool results with `triggerTurn: false`, making it available to the next natural LLM call without triggering extra turns
 - The session file retains the original history, and the pruner keeps an index of summarized tool outputs — pruning affects only what the *next* request sees in active context
 
 ---

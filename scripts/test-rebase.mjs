@@ -3,9 +3,16 @@
 // summarizer, capture, frontier, index, and model-facing prune tool.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+import { AgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+const requireAgent = createRequire(import.meta.resolve('@earendil-works/pi-coding-agent'));
+// Resolve beside coding-agent (npm may nest this ESM-only transitive peer).
+const agentCorePath = requireAgent.resolve.paths('@earendil-works/pi-agent-core')
+  .map(base => join(base, '@earendil-works/pi-agent-core/dist/index.js')).find(existsSync);
+const { Agent } = await import(pathToFileURL(agentCorePath));
 import { build } from 'esbuild';
 
 const temp = mkdtempSync(join(process.cwd(), 'node_modules', '.pruner-rebase-'));
@@ -428,6 +435,68 @@ test('real /pruner now mixed skip notification states both reasons', async () =>
   await command.handler('now', h.ctx);
   assert.match(h.notifications.at(-1)[0], /or their summaries exceeded/);
   assert.equal(h.widgets.at(-1)[1], undefined);
+});
+
+// Exercise real Pi delivery and queue semantics; the normal harness only records
+// sendMessage calls and cannot detect hidden summaries causing extra model turns.
+test('multi-batch prune delivers summaries after results without extra answer turns', async () => {
+  const h = await harness({ config: { batchingMode: 'turn' }, branch: sessionBranch([1000, 1000, 1000], true) });
+  const sessionManager = SessionManager.inMemory();
+  let calls = 0;
+  const events = [];
+  const requests = [];
+  const agent = new Agent({
+    initialState: { model: { id: 'model', provider: 'test', api: 'test' }, tools: [h.tools.context_prune] },
+    convertToLlm: messages => messages.filter(m => m.role !== 'custom'),
+    streamFn: async () => {
+      requests.push([...agent.state.messages]);
+      calls++;
+      const message = { ...response(), api: 'test', timestamp: Date.now(),
+        stopReason: calls === 1 ? 'toolUse' : 'stop',
+        content: calls === 1
+          ? [{ type: 'toolCall', id: 'prune-call', name: 'context_prune', arguments: {} }]
+          : [{ type: 'text', text: 'Final answer' }] };
+      return { async *[Symbol.asyncIterator]() {}, result: async () => message };
+    },
+  });
+  // Use Pi's real public delivery method and end-of-turn flushing without
+  // constructing unrelated SDK model/auth/resource services.
+  const session = Object.create(AgentSession.prototype);
+  Object.assign(session, { agent, sessionManager, _isAgentRunActive: true,
+    _pendingCustomMessages: [], _pendingNextTurnMessages: [], _emit() {} });
+  // Pi >= 1.5 rebuilds agent messages from the session projection after each
+  // append; keep the real refresh so the next request sees delivered summaries.
+  session._entryIdsByMessage = new Map();
+  const deliveries = [];
+  h.pi.sendMessage = (message, options) => {
+    deliveries.push(options);
+    return session.sendCustomMessage(message, options);
+  };
+  const tool = agent.state.tools[0];
+  const execute = tool.execute;
+  tool.execute = (...args) => execute(...args.slice(0, 4), h.ctx);
+  agent.subscribe(event => {
+    events.push(event);
+    if (event.type === 'message_end' && ['user', 'assistant', 'toolResult'].includes(event.message.role)) {
+      sessionManager.appendMessage(event.message);
+    }
+    if (event.type === 'turn_end') session._flushPendingCustomMessages();
+  });
+  await agent.prompt('Prune and answer');
+  assert.equal(deliveries.length, 3);
+  assert.ok(deliveries.every(options => options.triggerTurn === false));
+  assert.equal(calls, 2, 'only prune invocation and one final answer');
+  const summaries = requests[1].filter(m => m.customType === CUSTOM_TYPE_SUMMARY);
+  assert.equal(summaries.length, 3, 'all summaries available for immediate next request');
+  const branch = sessionManager.getBranch();
+  const resultIndex = branch.findIndex(e => e.message?.role === 'toolResult');
+  const summaryIndexes = branch.flatMap((e, i) => e.customType === CUSTOM_TYPE_SUMMARY ? [i] : []);
+  assert.equal(summaryIndexes.length, 3);
+  assert.ok(summaryIndexes.every(i => i > resultIndex), 'persist summaries only after tool result');
+  assert.equal(events.filter(e => e.type === 'agent_end').length, 1);
+  assert.equal(agent.state.isStreaming, false);
+  assert.equal(agent.hasQueuedMessages(), false);
+  assert.equal(h.working.at(-1), undefined);
 });
 
 process.on('exit', () => rmSync(temp, { recursive: true, force: true }));
