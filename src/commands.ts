@@ -77,11 +77,12 @@ const SUBCOMMANDS = [
   { value: "settings", label: "settings  — interactive settings overlay" },
   { value: "on",       label: "on        — enable context pruning" },
   { value: "off",      label: "off       — disable context pruning" },
-  { value: "status",  label: "status    — show status, model, thinking, prune trigger, and status line" },
+  { value: "status",  label: "status    — show status, model, thinking, prune trigger, threshold, and status line" },
   { value: "model",   label: "model     — show or set the summarizer model" },
   { value: "thinking", label: "thinking  — show or set the summarizer thinking level" },
   { value: "prune-on", label: "prune-on  — show or set the trigger mode" },
   { value: "batching", label: "batching  — show or set the batching mode (turn / agent-message)" },
+  { value: "concurrency", label: "concurrency — show or set max parallel summarizer calls" },
   { value: "stats",   label: "stats     — show cumulative summarizer token/cost stats" },
   { value: "tree",    label: "tree      — browse pruned tool calls in a foldable tree" },
   { value: "now",     label: "now       — flush pending tool calls immediately (widget progress)" },
@@ -112,7 +113,7 @@ Usage:
   /pruner settings                         Tabbed settings dialog (General / Summarizer / Display; Global + Project scopes)
   /pruner on                               Enable context pruning
   /pruner off                              Disable context pruning
-  /pruner status                           Show status, model, prune trigger, batching mode, and stats
+  /pruner status                           Show status, model, prune trigger, batching mode, threshold, and stats
   /pruner model                            Show the current summarizer model
   /pruner model default                    Reset summarizer to the active Pi session model
   /pruner model <provider/id>              Set explicit summarizer model (e.g. anthropic/claude-haiku-3-5)
@@ -148,6 +149,11 @@ Batching mode:
 Batch calls (configurable in /pruner settings):
   - parallel (default): summarize multiple pending batches concurrently for lower latency on cloud APIs.
   - serial: summarize pending batches one at a time. Safe for local or rate-limited setups.
+  /pruner concurrency [n] shows or sets the max parallel summarizer calls in parallel mode (default 4).
+
+Minimum raw-size guard (Min raw chars to prune, default 700):
+  - Batches whose raw tool-result text is below the threshold are skipped quietly before the summarizer runs;
+    the original results stay in context and the prune frontier advances. Set 0 to disable.
 
 Mode guidance:
   - every-turn: only for debugging / testing summary behavior. Rewrites earlier context too often and can repeatedly bust provider prompt caches.
@@ -290,7 +296,7 @@ export function registerCommands(
   pi: ExtensionAPI,
   currentConfig: { value: ContextPruneConfig },
   flushPending: (ctx: ExtensionCommandContext, options?: FlushOptions) => Promise<
-    | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number }
+    | { ok: true; reason: "flushed" | "skipped-oversized" | "skipped-too-small" | "skipped"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number }
     | { ok: false; reason: string; error?: string }
   >,
   capturePendingBatches: (ctx: ExtensionCommandContext) => CapturedBatch[],
@@ -384,7 +390,7 @@ export function registerCommands(
             ? `${summarizerThinkingLabel(cfg.summarizerModel.thinkingLevel)} (${cfg.summarizerModel.thinkingLevel})`
             : "default (active model)";
           ctx.ui.notify(
-            `pruner status:\n  enabled:  ${cfg.enabled}\n  model:    ${modelLine}\n  thinking: ${thinkingLine}\n  trigger:  ${mode}\n  batching: ${batchingModeLabel(cfg.batchingMode)} (${cfg.batchingMode})\n  calls:    ${batchExecutionLabel(cfg.batchExecution)} (${cfg.batchExecution})\n  status:   ${pruneStatusLineLabel(cfg)}\n  icons:    ${cfg.useNerdFontIcons ? "Nerd Font (labs)" : "Unicode"}\n  startup:  ${cfg.showStartupNotice ? "on" : "off"}\n  remind:   ${cfg.remindUnprunedCount ? "on" : "off"} (agentic-auto only)${statsLine}`,
+            `pruner status:\n  enabled:  ${cfg.enabled}\n  model:    ${modelLine}\n  thinking: ${thinkingLine}\n  trigger:  ${mode}\n  batching: ${batchingModeLabel(cfg.batchingMode)} (${cfg.batchingMode})\n  calls:    ${batchExecutionLabel(cfg.batchExecution)} (${cfg.batchExecution})${cfg.batchExecution === "parallel" ? `, max ${cfg.summarizerConcurrency}` : ""}\n  min raw:  ${cfg.minRawCharsToPrune === 0 ? "disabled" : `${cfg.minRawCharsToPrune} chars`}\n  status:   ${pruneStatusLineLabel(cfg)}\n  icons:    ${cfg.useNerdFontIcons ? "Nerd Font (labs)" : "Unicode"}\n  startup:  ${cfg.showStartupNotice ? "on" : "off"}\n  remind:   ${cfg.remindUnprunedCount ? "on" : "off"} (agentic-auto only)${statsLine}`,
           );
           break;
         }
@@ -571,6 +577,27 @@ export function registerCommands(
         }
 
         // ── /pruner batching [value] ──
+        // ── /pruner concurrency [n] ── fork: cap parallel summarizer calls ──
+        case "concurrency": {
+          const concurrencyArg = subArgs[0];
+          if (!concurrencyArg) {
+            ctx.ui.notify(`Max parallel summarizer calls: ${currentConfig.value.summarizerConcurrency} (batch calls: ${currentConfig.value.batchExecution})`);
+            return;
+          }
+          const parsed = Number(concurrencyArg);
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 16) {
+            ctx.ui.notify("Invalid summarizer concurrency: use an integer from 1 to 16.", "warning");
+            return;
+          }
+          const updated = await patchConfig(
+            { summarizerConcurrency: parsed },
+            { cwd: ctx.cwd, trustedProject: trustedProjectFromCtx(ctx) },
+          );
+          currentConfig.value = updated.config;
+          ctx.ui.notify(`Max parallel summarizer calls set to: ${currentConfig.value.summarizerConcurrency}`);
+          break;
+        }
+
         case "batching": {
           const batchArg = subArgs[0];
           let nextBatching: ContextPruneConfig["batchingMode"];
@@ -648,6 +675,16 @@ export function registerCommands(
                 "warning"
               );
             }
+            break;
+          }
+
+          if (result.reason === "skipped-too-small" || result.reason === "skipped") {
+            ctx.ui.notify(
+              result.reason === "skipped-too-small"
+                ? `pruner: skipped ${result.toolCallCount} tool call${result.toolCallCount === 1 ? "" : "s"} from ${result.batchCount} batch${result.batchCount === 1 ? "" : "es"} — raw tool-result text stayed below the configured minimum (${currentConfig.value.minRawCharsToPrune} chars), so the original results were kept and the frontier advanced`
+                : `pruner: skipped ${result.toolCallCount} tool call${result.toolCallCount === 1 ? "" : "s"} — batches were below the minimum or their summaries exceeded the raw results; original results were kept and the frontier advanced`,
+              "info"
+            );
             break;
           }
 

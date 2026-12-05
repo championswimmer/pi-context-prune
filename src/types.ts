@@ -32,8 +32,8 @@
  * API CONSTRAINTS (Ph1 step 6):
  *   - Pruning MUST happen in the `context` event via { messages: filtered },
  *     never by mutating session history (pi.appendEntry / session file untouched)
- *   - Summary injection uses pi.sendMessage(..., { deliverAs: "steer" }) from
- *     inside the turn_end handler so it lands before the next LLM call
+ *   - Runtime summary injection uses pi.sendMessage(..., { triggerTurn: false })
+ *     so it lands after tool results and before the next natural LLM call
  *   - Original full tool outputs are preserved in IndexEntryData (session custom
  *     entries) and accessible via context_tree_query at any time
  *   - v1 prunes only ToolResultMessage entries; the AssistantMessage tool-call
@@ -196,6 +196,16 @@ export interface ContextPruneConfig extends Record<string, unknown> {
   /** When to trigger summarization and pruning */
   pruneOn: PruneOn;
   /**
+   * Fork: maximum number of summarizer LLM calls in flight at once when
+   * batchExecution is "parallel". Serial mode always runs one at a time.
+   */
+  summarizerConcurrency: number;
+  /**
+   * Minimum raw tool-result character count required before a batch is even
+   * considered for summarization. 0 disables this pre-summarization guard.
+   */
+  minRawCharsToPrune: number;
+  /**
    * Whether to inject a small ephemeral reminder before each LLM call
    * telling the model how many unpruned tool-call results have piled up.
    * Only honored when `enabled && pruneOn === "agentic-auto"`. In all other
@@ -231,6 +241,8 @@ export const DEFAULT_CONFIG: ContextPruneConfig = {
   showStartupNotice: true,
   summarizerModel: null,
   pruneOn: "agentic-auto",
+  minRawCharsToPrune: 700,
+  summarizerConcurrency: 4,
   remindUnprunedCount: true,
   notifySkipped: true,
   batchingMode: "agent-message",
@@ -315,7 +327,7 @@ export interface SummarizerStats {
 }
 
 /** Outcome of the most recent completed prune attempt. */
-type PruneFrontierOutcome = "summarized" | "skipped-oversized";
+type PruneFrontierOutcome = "summarized" | "skipped-oversized" | "skipped-too-small" | "skipped";
 
 /**
  * Snapshot of the last successfully completed prune attempt boundary.
@@ -366,7 +378,7 @@ type BatchTextProgressCallback = (
 
 /** Options accepted by `flushPending`. */
 export interface FlushOptions {
-  /** Delivery path: "runtime" uses sendMessage/steer (default); "session" writes directly to session. */
+  /** Delivery path: "runtime" uses non-triggering sendMessage (default); "session" writes directly to session. */
   delivery?: "runtime" | "session";
   /**
    * When provided, invoked before and after each batch summarizer call. Used by
@@ -419,6 +431,8 @@ export interface SummarizeBatchesOptions {
   onProgress?: ProgressCallback;
   /** Receives streamed summary text character counts for each batch. */
   onBatchTextProgress?: BatchTextProgressCallback;
+  /** Invoked when one batch's summarizer call has finished (success or failed/null). */
+  onBatchComplete?: (index: number, total: number, batch: CapturedBatch, result: SummarizeResult | null) => void;
   /**
    * Abort signal forwarded to every individual summarizeBatch() call.
    * When fired, all in-flight stream calls are cancelled.
