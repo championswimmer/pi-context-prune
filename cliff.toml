@@ -44,6 +44,10 @@ filter_commits = false
 tag_pattern = "v[0-9]+\\.[0-9]+\\.[0-9]+.*"
 topo_order = false
 sort_commits = "oldest"
+commit_preprocessors = [
+  { pattern = '\(#([0-9]+)\)', replace = "([#${1}](https://github.com/championswimmer/pi-context-prune/pull/${1}))" },
+  { pattern = '\bPR #([0-9]+)\b', replace = "PR [#${1}](https://github.com/championswimmer/pi-context-prune/pull/${1})" },
+]
 commit_parsers = [
   { message = "^(chore|docs)(\\([^)]*\\))?: update changelog", skip = true },
   { message = "^(chore(\\(\\S+\\))?:\\s*)?[Rr]elease:?\\s+v?[0-9]+\\.[0-9]+\\.[0-9]+", skip = true },
