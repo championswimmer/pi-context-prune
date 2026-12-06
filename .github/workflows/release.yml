@@ -9,6 +9,9 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -18,6 +21,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -25,6 +30,9 @@ jobs:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
+
+      - name: Ensure npm supports trusted publishing
+        run: npm install --global npm@^11.5.1
 
       - name: Verify tag matches package.json version
         run: |
@@ -37,11 +45,92 @@ jobs:
             exit 1
           fi
 
-      - name: Install dependencies
-        run: npm install --ignore-scripts
+      - name: Verify tagged commit is on main
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tagged commit $GITHUB_SHA is not reachable from origin/main"
+            exit 1
+          fi
 
-      - name: Build
-        run: npm run build --if-present
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build, check package, and run tests
+        run: npm run check
 
       - name: Publish to npm with trusted publishing
-        run: npm publish --access public --provenance
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          case "$VERSION" in
+            *-*) NPM_TAG="next" ;;
+            *) NPM_TAG="latest" ;;
+          esac
+          npm publish --access public --provenance --tag "$NPM_TAG"
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    concurrency:
+      group: changelog-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tagged commit with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes for this tag
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: ${{ contains(github.ref_name, '-') && '--current --strip header' || '--current --ignore-tags "-" --strip header' }}
+        env:
+          OUTPUT: RELEASE_NOTES.md
+          GITHUB_REPO: ${{ github.repository }}
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRE=""
+          case "$GITHUB_REF_NAME" in *-*) PRE="--prerelease" ;; esac
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [ -s RELEASE_NOTES.md ]; then
+              gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+            fi
+          elif [ -s RELEASE_NOTES.md ]; then
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md --verify-tag $PRE
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $PRE
+          fi
+
+      - name: Checkout main for CHANGELOG.md update
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          rm -f RELEASE_NOTES.md
+          git fetch origin main --tags
+          git checkout -B main origin/main
+
+      - name: Regenerate CHANGELOG.md (stable releases only)
+        if: ${{ !contains(github.ref_name, '-') }}
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --ignore-tags "-" --verbose
+        env:
+          OUTPUT: CHANGELOG.md
+          GITHUB_REPO: ${{ github.repository }}
+
+      - name: Commit CHANGELOG.md to main
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          git add CHANGELOG.md
+          git diff --cached --quiet -- CHANGELOG.md && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'docs: update changelog [skip ci]'
+          git pull --rebase origin main
+          git push origin HEAD:main
