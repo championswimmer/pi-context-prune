@@ -111,7 +111,7 @@ jobs:
         if: ${{ !contains(github.ref_name, '-') }}
         run: |
           rm -f RELEASE_NOTES.md
-          git fetch origin main --tags
+          git fetch --force origin main --tags
           git checkout -B main origin/main
 
       - name: Regenerate CHANGELOG.md (stable releases only)
