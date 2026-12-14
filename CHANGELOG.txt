@@ -1,3 +1,7 @@
+## [3.3.0]
+
+- [#52](https://github.com/championswimmer/pi-context-prune/pull/52) feat: add compact per-version PR changelogs
+
 ## [3.2.1]
 
 - [Compare v3.2.0...v3.2.1](https://github.com/championswimmer/pi-context-prune/compare/v3.2.0...v3.2.1)
