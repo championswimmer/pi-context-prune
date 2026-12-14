@@ -17,7 +17,8 @@
     "dist/index.d.ts",
     "dist/src/*.js",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.txt"
   ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json",
@@ -27,7 +28,10 @@
     "test": "npm run build && node --test scripts/test-usage.mjs scripts/test-status.mjs",
     "check:package": "node scripts/check-package.mjs",
     "prepack": "npm run build && npm run check:package",
-    "prepublishOnly": "npm run check"
+    "prepublishOnly": "npm run check",
+    "changelog:generate": "node scripts/generate-changelog.mjs --history-only",
+    "changelog:check": "node scripts/generate-changelog.mjs --history-only --check",
+    "version": "node scripts/generate-changelog.mjs && git add CHANGELOG.txt"
   },
   "keywords": [
     "pi-package"
@@ -45,7 +49,8 @@
     "extensions": [
       "./dist/index.js"
     ],
-    "image": "https://raw.githubusercontent.com/championswimmer/pi-context-prune/main/assets/banner.png"
+    "image": "https://raw.githubusercontent.com/championswimmer/pi-context-prune/main/assets/banner.png",
+    "changelogPath": "./CHANGELOG.txt"
   },
   "dependencies": {
     "pi-extension-settings-tui": "^0.4.0"
