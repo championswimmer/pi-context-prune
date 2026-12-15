@@ -175,6 +175,7 @@ function toolCallNode(record: ToolCallRecord, depth: number): TreeNode {
 export class TreeBrowser implements Component {
   private flatRows: VisibleRow[] = [];
   private selectedIndex = 0;
+  private scrollOffset = 0;
   private theme: Theme;
   private onDone: () => void;
   private summaryOverlay: SummaryOverlayState | null = null;
@@ -208,6 +209,35 @@ export class TreeBrowser implements Component {
     if (this.selectedIndex >= this.flatRows.length) {
       this.selectedIndex = Math.max(0, this.flatRows.length - 1);
     }
+    this.ensureSelectionVisible();
+  }
+
+  private getOverlayMaxHeight(): number {
+    const rows = typeof process.stdout.rows === "number" ? process.stdout.rows : 50;
+    return Math.max(10, Math.floor(rows * 0.7));
+  }
+
+  private getTreeViewportRows(): number {
+    // Keep tree rows within the same 70% overlay cap used by /pruner tree.
+    // Box chrome + header consume 4 rows (top, hint, blank, bottom).
+    return Math.max(5, this.getOverlayMaxHeight() - 4);
+  }
+
+  private ensureSelectionVisible(viewportRows = this.getTreeViewportRows()): void {
+    if (this.flatRows.length === 0) {
+      this.scrollOffset = 0;
+      return;
+    }
+
+    if (this.selectedIndex < this.scrollOffset) {
+      this.scrollOffset = this.selectedIndex;
+    } else if (this.selectedIndex >= this.scrollOffset + viewportRows) {
+      this.scrollOffset = this.selectedIndex - viewportRows + 1;
+    }
+
+    const maxOffset = Math.max(0, this.flatRows.length - viewportRows);
+    if (this.scrollOffset > maxOffset) this.scrollOffset = maxOffset;
+    if (this.scrollOffset < 0) this.scrollOffset = 0;
   }
 
   handleInput(data: string): void {
@@ -229,11 +259,13 @@ export class TreeBrowser implements Component {
         this.selectedIndex === 0
           ? this.flatRows.length - 1
           : this.selectedIndex - 1;
+      this.ensureSelectionVisible();
     } else if (kb.matches(data, "tui.select.down")) {
       this.selectedIndex =
         this.selectedIndex === this.flatRows.length - 1
           ? 0
           : this.selectedIndex + 1;
+      this.ensureSelectionVisible();
     } else if (kb.matches(data, "tui.select.confirm") || data === " ") {
       const row = this.flatRows[this.selectedIndex];
       if (row && !row.node.isLeaf) {
@@ -250,29 +282,36 @@ export class TreeBrowser implements Component {
   render(width: number): string[] {
     const innerWidth = Math.max(0, width - 2);
 
-    let baseLines: string[];
     if (this.flatRows.length === 0) {
       const msg = this.theme.fg("muted", "(no pruned tool calls in this session)");
-      baseLines = boxLines([msg], width, "Pruned Tool Calls", this.theme);
-    } else {
-      const contentLines: string[] = [
-        this.theme.fg("dim", "Enter/Space expand • Ctrl-O open summary • Esc/q close"),
-        "",
-      ];
-      for (let i = 0; i < this.flatRows.length; i++) {
-        const row = this.flatRows[i];
-        const line = this.renderRow(row.node, innerWidth, i === this.selectedIndex);
-        contentLines.push(line);
-      }
-
-      baseLines = boxLines(contentLines, width, "Pruned Tool Calls", this.theme);
+      return boxLines([msg], width, "Pruned Tool Calls", this.theme);
     }
 
-    if (!this.summaryOverlay) {
-      return baseLines;
+    if (this.summaryOverlay) {
+      return this.renderWithSummaryOverlay(width);
     }
 
-    return this.renderWithSummaryOverlay(baseLines, width);
+    const viewportRows = this.getTreeViewportRows();
+    this.ensureSelectionVisible(viewportRows);
+
+    const contentLines: string[] = [
+      this.theme.fg("dim", "Enter/Space expand • Ctrl-O open summary • Esc/q close"),
+      "",
+    ];
+    const visibleRows = this.flatRows.slice(
+      this.scrollOffset,
+      this.scrollOffset + viewportRows,
+    );
+    for (const row of visibleRows) {
+      const line = this.renderRow(
+        row.node,
+        innerWidth,
+        row.index === this.selectedIndex,
+      );
+      contentLines.push(line);
+    }
+
+    return boxLines(contentLines, width, "Pruned Tool Calls", this.theme);
   }
 
   private openSelectedSummary(): void {
@@ -288,16 +327,18 @@ export class TreeBrowser implements Component {
     };
   }
 
-  private renderWithSummaryOverlay(baseLines: string[], width: number): string[] {
+  private renderWithSummaryOverlay(width: number): string[] {
     const overlay = this.summaryOverlay;
-    if (!overlay) return baseLines;
+    if (!overlay) return [];
 
-    const overlayWidth = Math.max(60, width - 2);
+    const overlayWidth = Math.min(width, Math.max(60, width - 2));
     const overlayInnerWidth = Math.max(1, overlayWidth - 2);
     const markdown = new Markdown(overlay.text, 1, 0, getMarkdownTheme());
     const markdownLines = markdown.render(Math.max(1, overlayInnerWidth));
-    const reservedLines = 5;
-    const maxContentHeight = Math.max(12, Math.min(markdownLines.length, baseLines.length + 8));
+    const maxContentHeight = Math.max(
+      3,
+      Math.min(markdownLines.length, this.getOverlayMaxHeight() - 7),
+    );
     const maxScroll = Math.max(0, markdownLines.length - maxContentHeight);
     overlay.scrollOffset = Math.min(overlay.scrollOffset, maxScroll);
 
@@ -323,19 +364,9 @@ export class TreeBrowser implements Component {
       "Pruned Summary",
       this.theme,
     );
-
-    const canvasHeight = Math.max(baseLines.length, overlayLines.length + 2);
-    const blankLine = " ".repeat(width);
-    const composed = Array.from({ length: canvasHeight }, (_, index) => baseLines[index] ?? blankLine);
-    const startRow = Math.max(0, Math.floor((canvasHeight - overlayLines.length) / 2));
     const leftPad = Math.max(0, Math.floor((width - overlayWidth) / 2));
     const rightPad = Math.max(0, width - leftPad - overlayWidth);
-
-    for (let i = 0; i < overlayLines.length && startRow + i < composed.length; i++) {
-      composed[startRow + i] = " ".repeat(leftPad) + overlayLines[i] + " ".repeat(rightPad);
-    }
-
-    return composed;
+    return overlayLines.map((line) => " ".repeat(leftPad) + line + " ".repeat(rightPad));
   }
 
   private renderRow(
