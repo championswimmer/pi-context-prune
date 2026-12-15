@@ -25,7 +25,7 @@
     "clean": "rm -rf dist",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check": "npm run build && npm run check:package && npm test",
-    "test": "npm run build && node --test scripts/test-usage.mjs scripts/test-status.mjs",
+    "test": "npm run build && node --test scripts/test-usage.mjs scripts/test-status.mjs scripts/test-tree-browser.mjs",
     "check:package": "node scripts/check-package.mjs",
     "prepack": "npm run build && npm run check:package",
     "prepublishOnly": "npm run check",
