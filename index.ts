@@ -33,6 +33,7 @@ import {
   CUSTOM_TYPE_INDEX,
   CUSTOM_TYPE_STATS,
   CUSTOM_TYPE_FRONTIER,
+  BATCHING_MODES,
 } from "./src/types.js";
 import { StatsAccumulator } from "./src/stats.js";
 import { registerContextPruneTool } from "./src/context-prune-tool.js";
@@ -77,7 +78,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   type FlushResult =
-    | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number }
+    | { ok: true; reason: "flushed" | "skipped-oversized" | "skipped-too-small" | "skipped"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number }
     | { ok: false; reason: "empty" | "already-flushing" | "summarizer-failed" | "stale-context" | "failed" | "aborted"; error?: string };
 
   type SessionAppender = {
@@ -89,6 +90,22 @@ export default function (pi: ExtensionAPI) {
     err instanceof Error && err.message.includes("This extension ctx is stale");
 
   const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+  const batchRawCharCount = (batch: CapturedBatch) => batch.toolCalls.reduce((sum, tc) => sum + tc.resultText.length, 0);
+
+  const batchingModeLabel = (config: ContextPruneConfig) =>
+    BATCHING_MODES.find((mode) => mode.value === config.batchingMode)?.label ?? config.batchingMode;
+
+  const workingStatusText = (completed: number, total: number, config: ContextPruneConfig) =>
+    `Context prune: ${completed}/${total} batches completed (${batchingModeLabel(config)})`;
+
+  const safeSetWorkingMessage = (ctx: any, message?: string) => {
+    try {
+      ctx.ui.setWorkingMessage?.(message);
+    } catch (err) {
+      if (!isStaleContextError(err)) throw err;
+    }
+  };
 
   const safeNotify = (ctx: any, message: string, type: "info" | "warning" | "error" = "info") => {
     try {
@@ -171,7 +188,7 @@ export default function (pi: ExtensionAPI) {
   // Summarizes + indexes all pending batches.
   // Execution strategy (parallel vs serial) is controlled by config.batchExecution
   // (default: "parallel"). Runtime delivery is used while the agent/tool loop is
-  // active so Pi can place steer messages at protocol-safe boundaries. Session
+  // active so Pi can place non-triggering messages at protocol-safe boundaries. Session
   // delivery is used only for agent-message's final-message flush, where
   // print-mode Pi may invalidate pi.* while the summarizer LLM call is in flight.
   const flushPending = async (ctx: any, options: FlushOptions = {}): Promise<FlushResult> => {
@@ -228,47 +245,107 @@ export default function (pi: ExtensionAPI) {
 
     try {
       setPruneStatusWidget(ctx, currentConfig.value, "summarizing…", statsAccum.getStats());
+      let completedBatchCount = 0;
+      const setWorkingProgress = () => {
+        safeSetWorkingMessage(ctx, workingStatusText(completedBatchCount, batches.length, currentConfig.value));
+      };
+      const markBatchCompleted = () => {
+        completedBatchCount = Math.min(batches.length, completedBatchCount + 1);
+        setWorkingProgress();
+      };
+      setWorkingProgress();
 
       const reportBatchTextProgress = (index: number, total: number, batch: CapturedBatch, receivedChars: number) => {
         options.onBatchTextProgress?.(index, total, batch, receivedChars);
       };
 
-      // Summarize batches according to config.batchExecution (parallel by default,
-      // or serial when opted in via settings).
-      const results = await summarizeBatches(batches, currentConfig.value, ctx, {
-        onProgress: options.onProgress,
-        onBatchTextProgress: reportBatchTextProgress,
-        onUsage,
-        signal: options.signal,
-        sessionId: usageSessionId,
-      });
+      const minRawCharsToPrune = currentConfig.value.minRawCharsToPrune;
+      const shouldSkipTooSmall = (batch: CapturedBatch) =>
+        minRawCharsToPrune > 0 && batchRawCharCount(batch) < minRawCharsToPrune;
 
-      // Process results in order; stop at first null (individual call failure).
-      // Batches before the first failure are persisted; remaining are restored to
-      // pendingBatches so they are retried on the next flush.
+      type BatchOutcome =
+        | { kind: "too-small" }
+        | { kind: "summarized"; result: import("./src/types.js").SummarizeResult }
+        | { kind: "failed" };
+
+      // Undersized batches are skipped before any LLM call; only eligible
+      // batches go to the summarizer (parallel or serial per config.batchExecution).
+      const outcomes: BatchOutcome[] = batches.map((batch) =>
+        shouldSkipTooSmall(batch) ? { kind: "too-small" } : { kind: "failed" }
+      );
+      const eligibleIndexes = batches
+        .map((batch, index) => (shouldSkipTooSmall(batch) ? -1 : index))
+        .filter((index) => index >= 0);
+
+      completedBatchCount = batches.length - eligibleIndexes.length;
+      for (let i = 0; i < batches.length; i++) {
+        if (outcomes[i]?.kind === "too-small") options.onProgress?.(i, batches.length, batches[i], "skipped");
+      }
+      setWorkingProgress();
+
+      if (eligibleIndexes.length > 0) {
+        const eligibleBatches = eligibleIndexes.map((index) => batches[index]);
+        const toOriginal = (eligibleIndex: number) => eligibleIndexes[eligibleIndex] ?? eligibleIndex;
+        const results = await summarizeBatches(eligibleBatches, currentConfig.value, ctx, {
+          onProgress: options.onProgress
+            ? (eligibleIndex, _total, batch, stage) => options.onProgress!(toOriginal(eligibleIndex), batches.length, batch, stage)
+            : undefined,
+          onBatchTextProgress: (eligibleIndex, _total, batch, receivedChars) => {
+            reportBatchTextProgress(toOriginal(eligibleIndex), batches.length, batch, receivedChars);
+          },
+          onUsage,
+          onBatchComplete: () => {
+            markBatchCompleted();
+          },
+          signal: options.signal,
+          sessionId: usageSessionId,
+        });
+        for (let i = 0; i < eligibleIndexes.length; i++) {
+          const result = results[i];
+          outcomes[eligibleIndexes[i]] = result ? { kind: "summarized", result } : { kind: "failed" };
+        }
+      } else {
+        completedBatchCount = batches.length;
+        setWorkingProgress();
+      }
+
+      // Process outcomes in order; stop at first failed summarizer call.
+      // Batches before the first failure are persisted or marked skipped;
+      // remaining are restored to pendingBatches so they are retried later.
       const processedBatches: CapturedBatch[] = [];
       let totalRawCharCount = 0;
       let totalSummaryCharCount = 0;
       let totalToolCallCount = 0;
       const oversizedBatches: CapturedBatch[] = [];
+      const tooSmallBatches: CapturedBatch[] = [];
       let firstFailureIndex = -1;
+      let persistedSummaryCount = 0;
 
       for (let i = 0; i < batches.length; i++) {
-        const result = results[i];
-        if (!result) {
+        const outcome = outcomes[i];
+        const batch = batches[i];
+        const rawCharCount = batchRawCharCount(batch);
+        totalRawCharCount += rawCharCount;
+        totalToolCallCount += batch.toolCalls.length;
+
+        if (!outcome || outcome.kind === "failed") {
+          totalRawCharCount -= rawCharCount;
+          totalToolCallCount -= batch.toolCalls.length;
           firstFailureIndex = i;
           break;
         }
 
-        const batch = batches[i];
-        const batchRawCharCount = batch.toolCalls.reduce((s, tc) => s + tc.resultText.length, 0);
+        if (outcome.kind === "too-small") {
+          tooSmallBatches.push(batch);
+          processedBatches.push(batch);
+          continue;
+        }
+
+        const result = outcome.result;
         const summaryRefs = indexer.allocateSummaryRefs(batch);
         const summaryText = wrapSummaryForContext(result.summaryText + formatSummaryToolCallRefs(summaryRefs));
-        const shouldSkipOversized = summaryText.length > batchRawCharCount;
-
-        totalRawCharCount += batchRawCharCount;
+        const shouldSkipOversized = summaryText.length > rawCharCount;
         totalSummaryCharCount += summaryText.length;
-        totalToolCallCount += batch.toolCalls.length;
 
         const batchDetails = makeSummaryDetails(batch, summaryRefs);
 
@@ -280,7 +357,9 @@ export default function (pi: ExtensionAPI) {
             if (delivery === "runtime") {
               pi.sendMessage(
                 { customType: CUSTOM_TYPE_SUMMARY, content: summaryText, display: false, details: batchDetails },
-                { deliverAs: "steer" }
+                // Summaries are context, not new instructions. Queue them until the
+                // tool results are persisted without extending the agent run.
+                { deliverAs: "steer", triggerTurn: false }
               );
               indexer.registerSummaryRefs(summaryRefs);
               indexer.addBatch(batch, pi);
@@ -289,6 +368,7 @@ export default function (pi: ExtensionAPI) {
               indexer.registerSummaryRefs(summaryRefs);
               persistBatchIndex(batch, appendEntry);
             }
+            persistedSummaryCount += 1;
           } else {
             oversizedBatches.push(batch);
           }
@@ -320,6 +400,18 @@ export default function (pi: ExtensionAPI) {
       const lastBatch = processedBatches[processedBatches.length - 1];
       const lastTC = lastBatch.toolCalls[lastBatch.toolCalls.length - 1];
       const allOversized = oversizedBatches.length === processedBatches.length;
+      const allTooSmall = tooSmallBatches.length === processedBatches.length;
+      const anySkipped = oversizedBatches.length > 0 || tooSmallBatches.length > 0;
+      const outcome =
+        persistedSummaryCount > 0
+          ? "summarized"
+          : allTooSmall
+            ? "skipped-too-small"
+            : allOversized
+              ? "skipped-oversized"
+              : anySkipped
+                ? "skipped"
+                : "summarized";
       const frontierSnapshot: PruneFrontier = {
         lastAttemptedToolCallId: lastTC.toolCallId,
         lastAttemptedToolName: lastTC.toolName,
@@ -329,7 +421,7 @@ export default function (pi: ExtensionAPI) {
         attemptedToolCallCount: totalToolCallCount,
         rawCharCount: totalRawCharCount,
         summaryCharCount: totalSummaryCharCount,
-        outcome: allOversized ? "skipped-oversized" : "summarized",
+        outcome,
       };
 
       try {
@@ -346,11 +438,14 @@ export default function (pi: ExtensionAPI) {
 
       setPruneStatusWidget(ctx, currentConfig.value, statsAccum.getStats());
 
-      // Respect notifySkipped for both automatic flushes and /pruner now.
+      // Respect notifySkipped; tiny batches remain quiet on automatic flushes.
       if (currentConfig.value.notifySkipped) {
         for (const batch of oversizedBatches) {
-          const batchRaw = batch.toolCalls.reduce((s, tc) => s + tc.resultText.length, 0);
-          const batchSummaryLen = results[batches.indexOf(batch)]?.summaryText.length ?? 0;
+          const batchRaw = batchRawCharCount(batch);
+          const batchOutcome = outcomes[batches.indexOf(batch)];
+          const batchSummaryLen = batchOutcome?.kind === "summarized"
+            ? wrapSummaryForContext(batchOutcome.result.summaryText + formatSummaryToolCallRefs(indexer.allocateSummaryRefs(batch))).length
+            : 0;
           safeNotify(
             ctx,
             `pruner: skipped pruning turn ${batch.turnIndex} (${batch.toolCalls.length} tool call${batch.toolCalls.length === 1 ? "" : "s"}) — summary was ${batchSummaryLen} chars vs ${batchRaw} raw chars; frontier advanced past this range`,
@@ -361,7 +456,16 @@ export default function (pi: ExtensionAPI) {
 
       return {
         ok: true,
-        reason: allOversized ? "skipped-oversized" : "flushed",
+        reason:
+          persistedSummaryCount > 0
+            ? "flushed"
+            : allTooSmall
+              ? "skipped-too-small"
+              : allOversized
+                ? "skipped-oversized"
+                : anySkipped
+                  ? "skipped"
+                  : "flushed",
         batchCount: processedBatches.length,
         toolCallCount: totalToolCallCount,
         rawCharCount: totalRawCharCount,
@@ -382,6 +486,7 @@ export default function (pi: ExtensionAPI) {
       return { ok: false, reason: "failed", error: errorMessage(err) };
     } finally {
       if (reportedCount > 0) persistStats();
+      safeSetWorkingMessage(ctx);
       isFlushing = false;
     }
   };

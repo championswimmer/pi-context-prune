@@ -81,6 +81,11 @@ export async function summarizeBatch(
   // Fast-fail if already aborted before we even start.
   if (options.signal?.aborted) throw new Error("summarizeBatch: aborted before start");
 
+  // Keep size cancellation local: one runaway batch must not cancel its peers.
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(options.signal?.reason);
+  options.signal?.addEventListener("abort", forwardAbort, { once: true });
+
   try {
     const model = resolveModel(config, ctx);
 
@@ -119,12 +124,14 @@ export async function summarizeBatch(
         apiKey: auth.apiKey,
         headers: auth.headers,
         env: auth.env,
-        signal: options.signal,
+        signal: controller.signal,
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         ...summarizerThinkingOptions(config),
       }
     );
 
+    const rawCharCount = batch.toolCalls.reduce((sum, call) => sum + call.resultText.length, 0);
+    let oversizedText: string | undefined;
     let lastReportedChars = -1;
     options.onTextProgress?.(0);
     const reportTextProgress = (message: AssistantMessage) => {
@@ -140,6 +147,16 @@ export async function summarizeBatch(
       if (options.signal?.aborted) break;
       if (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end") {
         reportTextProgress(event.partial);
+        if (receivedTextChars(event.partial) > rawCharCount) {
+          // Preserve the crossing partial even if the provider clears aborted
+          // content. Returning it uses the existing oversized-skip/frontier path.
+          oversizedText = event.partial.content
+            .filter((content) => content.type === "text")
+            .map((content) => content.text)
+            .join("\n");
+          controller.abort();
+          break;
+        }
       }
     }
 
@@ -154,6 +171,9 @@ export async function summarizeBatch(
       }
     }
     if (options.signal?.aborted) throw new Error("summarizeBatch: aborted during stream");
+    if (oversizedText !== undefined) {
+      return { summaryText: oversizedText, usage: response.usage };
+    }
     reportTextProgress(response);
     // stopReason "aborted" means the provider cut the stream short (e.g. signal
     // fired just before the final chunk). Treat identically to the signal check
@@ -183,6 +203,8 @@ export async function summarizeBatch(
       "error"
     );
     return null;
+  } finally {
+    options.signal?.removeEventListener("abort", forwardAbort);
   }
 }
 
@@ -220,6 +242,7 @@ export async function summarizeBatches(
       },
     });
     options.onProgress?.(index, batches.length, batch, result ? "done" : "skipped");
+    options.onBatchComplete?.(index, batches.length, batch, result);
     return result;
   };
 
@@ -240,13 +263,22 @@ export async function summarizeBatches(
     return results;
   }
 
-  // Parallel (default) — one LLM call per batch, all in flight simultaneously.
-  // Wait for every in-flight call even on abort, so final usage callbacks and
-  // stats persistence cannot race with flushPending's finally block.
-  const settled = await Promise.allSettled(
-    batches.map((batch, index) => runBatch(batch, index))
-  );
+  // Parallel (default) — bounded worker pool (fork: config.summarizerConcurrency)
+  // preserving input order. Wait for every active worker even on abort, so final
+  // usage callbacks and stats persistence cannot race with flushPending's finally block.
+  const results: Array<SummarizeResult | null> = new Array(batches.length).fill(null);
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < batches.length) {
+      if (options.signal?.aborted) throw new Error("summarizeBatches: aborted before next batch");
+      const index = nextIndex++;
+      results[index] = await runBatch(batches[index], index);
+    }
+  };
+  const limit = Math.max(1, Math.floor(config.summarizerConcurrency || 1));
+  const workerCount = Math.min(limit, batches.length);
+  const settled = await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
   const failure = settled.find((result) => result.status === "rejected");
   if (failure?.status === "rejected") throw failure.reason;
-  return settled.map((result) => (result.status === "fulfilled" ? result.value : null));
+  return results;
 }
